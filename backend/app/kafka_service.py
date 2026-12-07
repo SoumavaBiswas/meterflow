@@ -1,8 +1,10 @@
+import asyncio
 from collections import defaultdict
 from datetime import datetime, timezone
 import json
 import logging
 import random
+import time
 from typing import Any, Optional
 import uuid
 
@@ -18,6 +20,7 @@ from app.models import (
     DlqEvent,
     IngestionRecord,
     IngestionStageRollup,
+    UsageDailyRollup,
     UsageEvent,
     UsageHourlyRollup,
 )
@@ -28,6 +31,9 @@ logger = logging.getLogger(__name__)
 class KafkaService:
     def __init__(self) -> None:
         self._producer: Optional[AIOKafkaProducer] = None
+        self._lag_cache: Optional[dict[str, Any]] = None
+        self._lag_cache_ts: float = 0.0
+        self._lag_lock = asyncio.Lock()
 
     async def start(self) -> None:
         settings = get_settings()
@@ -38,9 +44,9 @@ class KafkaService:
                 bootstrap_servers=settings.KAFKA_BOOTSTRAP_SERVERS,
                 value_serializer=lambda v: json.dumps(v, default=str).encode("utf-8"),
                 key_serializer=lambda k: k.encode("utf-8") if k else None,
-                request_timeout_ms=3000,
+                request_timeout_ms=5000,
                 linger_ms=5,
-                max_batch_size=65536,
+                max_batch_size=262144,
             )
             await producer.start()
             self._producer = producer
@@ -71,7 +77,46 @@ class KafkaService:
         record_metadata = await self._producer.send_and_wait(topic, value=payload, key=key)
         return record_metadata.topic, record_metadata.partition, record_metadata.offset
 
-    async def get_broker_lag_info(self) -> dict[str, Any]:
+    async def publish_batch(
+        self,
+        topic: str,
+        key: str,
+        payloads: list[dict[str, Any]],
+    ) -> list[tuple[str, int, int] | Exception]:
+        """Pipeline an entire batch into aiokafka's accumulator and await broker acks together."""
+        if not payloads:
+            return []
+        if self._producer is None:
+            await self.start()
+        if self._producer is None:
+            err = RuntimeError("Kafka broker is unreachable")
+            return [err for _ in payloads]
+
+        futures = []
+        for payload in payloads:
+            try:
+                fut = await self._producer.send(topic, value=payload, key=key)
+                futures.append(fut)
+            except Exception as exc:
+                futures.append(exc)
+
+        wait_indices = [i for i, f in enumerate(futures) if not isinstance(f, Exception)]
+        if wait_indices:
+            resolved = await asyncio.gather(
+                *[futures[i] for i in wait_indices], return_exceptions=True
+            )
+            for idx, res in zip(wait_indices, resolved):
+                futures[idx] = res
+
+        results: list[tuple[str, int, int] | Exception] = []
+        for item in futures:
+            if isinstance(item, Exception):
+                results.append(item)
+            else:
+                results.append((item.topic, item.partition, item.offset))
+        return results
+
+    async def get_broker_lag_info(self, max_age_seconds: float = 5.0) -> dict[str, Any]:
         settings = get_settings()
         if not settings.KAFKA_ENABLED:
             return {
@@ -79,6 +124,22 @@ class KafkaService:
                 "total_lag": 0,
                 "partition_lags": [],
             }
+
+        now = time.monotonic()
+        if self._lag_cache is not None and (now - self._lag_cache_ts) < max_age_seconds:
+            return self._lag_cache
+
+        async with self._lag_lock:
+            now = time.monotonic()
+            if self._lag_cache is not None and (now - self._lag_cache_ts) < max_age_seconds:
+                return self._lag_cache
+
+            info = await self._fetch_broker_lag_info(settings)
+            self._lag_cache = info
+            self._lag_cache_ts = time.monotonic()
+            return info
+
+    async def _fetch_broker_lag_info(self, settings) -> dict[str, Any]:
 
         consumer: Optional[AIOKafkaConsumer] = None
         admin: Optional[AIOKafkaAdminClient] = None
@@ -290,6 +351,36 @@ async def persist_events_batch(
                         },
                     )
                     await session.execute(r_stmt)
+
+                    daily_agg: dict[tuple[datetime, str, str], tuple[int, float]] = {}
+                    for (b_hr, ev_type, unit), (cnt, total_q) in rollup_agg.items():
+                        b_day = b_hr.replace(hour=0, minute=0, second=0, microsecond=0)
+                        dk = (b_day, ev_type, unit)
+                        dc, dq = daily_agg.get(dk, (0, 0.0))
+                        daily_agg[dk] = (dc + cnt, dq + total_q)
+
+                    daily_rows = [
+                        {
+                            "tenant_id": tenant_id,
+                            "bucket_day": k[0],
+                            "event_type": k[1],
+                            "unit": k[2],
+                            "event_count": v[0],
+                            "total_quantity": v[1],
+                        }
+                        for k, v in sorted(daily_agg.items())
+                    ]
+                    d_stmt = pg_insert(UsageDailyRollup).values(daily_rows)
+                    d_stmt = d_stmt.on_conflict_do_update(
+                        index_elements=["tenant_id", "bucket_day", "event_type", "unit"],
+                        set_={
+                            "event_count": UsageDailyRollup.event_count
+                            + d_stmt.excluded.event_count,
+                            "total_quantity": UsageDailyRollup.total_quantity
+                            + d_stmt.excluded.total_quantity,
+                        },
+                    )
+                    await session.execute(d_stmt)
 
                 await session.execute(
                     update(IngestionRecord)

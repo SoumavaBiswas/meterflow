@@ -20,6 +20,7 @@ from app.models import (
     IngestionRecord,
     IngestionStageRollup,
     Tenant,
+    UsageDailyRollup,
     UsageEvent,
     UsageHourlyRollup,
     User,
@@ -81,13 +82,28 @@ async def get_admin_overview(
                 )
             ).scalar_one()
         )
-        total_persisted = int(
-            (
-                await session.execute(
-                    select(func.coalesce(func.sum(UsageHourlyRollup.event_count), 0))
+        dist_rows = (
+            await session.execute(
+                select(
+                    UsageDailyRollup.unit,
+                    UsageDailyRollup.event_type,
+                    func.coalesce(func.sum(UsageDailyRollup.event_count), 0).label("event_count"),
+                    func.coalesce(func.sum(UsageDailyRollup.total_quantity), 0).label("total_quantity"),
                 )
-            ).scalar_one()
-        )
+                .group_by(UsageDailyRollup.unit, UsageDailyRollup.event_type)
+                .order_by(desc("event_count"))
+            )
+        ).all()
+        event_type_distribution = [
+            UnitAggregation(
+                unit=r[0],
+                event_type=r[1],
+                event_count=int(r[2]),
+                total_quantity=float(r[3]),
+            )
+            for r in dist_rows
+        ]
+        total_persisted = sum(u.event_count for u in event_type_distribution)
         recent_events_count = int(
             (
                 await session.execute(
@@ -144,17 +160,18 @@ async def get_admin_overview(
         else:
             consumer_health_status = "degraded"
 
-        day_bucket = func.date_trunc("day", UsageHourlyRollup.bucket_hour).label("bucket")
         ts_rows = (
             await session.execute(
                 select(
-                    day_bucket,
-                    func.coalesce(func.sum(UsageHourlyRollup.event_count), 0).label("event_count"),
-                    func.coalesce(func.sum(UsageHourlyRollup.total_quantity), 0).label("total_quantity"),
+                    UsageDailyRollup.bucket_day,
+                    func.coalesce(func.sum(UsageDailyRollup.event_count), 0).label("event_count"),
+                    func.coalesce(func.sum(UsageDailyRollup.total_quantity), 0).label("total_quantity"),
                 )
-                .where(UsageHourlyRollup.bucket_hour >= trend_start)
-                .group_by(day_bucket)
-                .order_by(day_bucket)
+                .where(
+                    UsageDailyRollup.bucket_day >= trend_start.replace(hour=0, minute=0, second=0, microsecond=0)
+                )
+                .group_by(UsageDailyRollup.bucket_day)
+                .order_by(UsageDailyRollup.bucket_day)
             )
         ).all()
         events_over_time = [
@@ -166,28 +183,14 @@ async def get_admin_overview(
             for r in ts_rows
         ]
 
-        dist_rows = (
-            await session.execute(
-                select(
-                    UsageHourlyRollup.unit,
-                    UsageHourlyRollup.event_type,
-                    func.coalesce(func.sum(UsageHourlyRollup.event_count), 0).label("event_count"),
-                    func.coalesce(func.sum(UsageHourlyRollup.total_quantity), 0).label("total_quantity"),
-                )
-                .group_by(UsageHourlyRollup.unit, UsageHourlyRollup.event_type)
-                .order_by(desc("event_count"))
+        rollup_by_tenant = (
+            select(
+                UsageDailyRollup.tenant_id.label("tenant_id"),
+                func.coalesce(func.sum(UsageDailyRollup.event_count), 0).label("event_count"),
             )
-        ).all()
-        event_type_distribution = [
-            UnitAggregation(
-                unit=r[0],
-                event_type=r[1],
-                event_count=int(r[2]),
-                total_quantity=float(r[3]),
-            )
-            for r in dist_rows
-        ]
-
+            .group_by(UsageDailyRollup.tenant_id)
+            .subquery()
+        )
         top_rows = (
             await session.execute(
                 select(
@@ -195,10 +198,9 @@ async def get_admin_overview(
                     Tenant.name,
                     Tenant.slug,
                     Tenant.plan,
-                    func.coalesce(func.sum(UsageHourlyRollup.event_count), 0).label("event_count"),
+                    func.coalesce(rollup_by_tenant.c.event_count, 0).label("event_count"),
                 )
-                .outerjoin(UsageHourlyRollup, UsageHourlyRollup.tenant_id == Tenant.id)
-                .group_by(Tenant.id, Tenant.name, Tenant.slug, Tenant.plan)
+                .outerjoin(rollup_by_tenant, rollup_by_tenant.c.tenant_id == Tenant.id)
                 .order_by(desc("event_count"))
                 .limit(6)
             )
@@ -278,9 +280,9 @@ async def list_tenants(
             (
                 await session.execute(
                     select(
-                        UsageHourlyRollup.tenant_id,
-                        func.coalesce(func.sum(UsageHourlyRollup.event_count), 0),
-                    ).group_by(UsageHourlyRollup.tenant_id)
+                        UsageDailyRollup.tenant_id,
+                        func.coalesce(func.sum(UsageDailyRollup.event_count), 0),
+                    ).group_by(UsageDailyRollup.tenant_id)
                 )
             ).all()
         )
@@ -288,11 +290,11 @@ async def list_tenants(
             (
                 await session.execute(
                     select(
-                        UsageHourlyRollup.tenant_id,
-                        func.coalesce(func.sum(UsageHourlyRollup.event_count), 0),
+                        UsageDailyRollup.tenant_id,
+                        func.coalesce(func.sum(UsageDailyRollup.event_count), 0),
                     )
-                    .where(UsageHourlyRollup.bucket_hour >= month_start)
-                    .group_by(UsageHourlyRollup.tenant_id)
+                    .where(UsageDailyRollup.bucket_day >= month_start)
+                    .group_by(UsageDailyRollup.tenant_id)
                 )
             ).all()
         )
@@ -440,8 +442,8 @@ async def update_tenant(
             (
                 await session.execute(
                     select(
-                        func.coalesce(func.sum(UsageHourlyRollup.event_count), 0)
-                    ).where(UsageHourlyRollup.tenant_id == tenant.id)
+                        func.coalesce(func.sum(UsageDailyRollup.event_count), 0)
+                    ).where(UsageDailyRollup.tenant_id == tenant.id)
                 )
             ).scalar_one()
         )
@@ -450,10 +452,10 @@ async def update_tenant(
             (
                 await session.execute(
                     select(
-                        func.coalesce(func.sum(UsageHourlyRollup.event_count), 0)
+                        func.coalesce(func.sum(UsageDailyRollup.event_count), 0)
                     ).where(
-                        UsageHourlyRollup.tenant_id == tenant.id,
-                        UsageHourlyRollup.bucket_hour >= month_start,
+                        UsageDailyRollup.tenant_id == tenant.id,
+                        UsageDailyRollup.bucket_day >= month_start,
                     )
                 )
             ).scalar_one()
@@ -647,14 +649,14 @@ async def list_platform_events(
         if not start_date and not end_date:
             r_filters = []
             if tenant_id:
-                r_filters.append(UsageHourlyRollup.tenant_id == tenant_id)
+                r_filters.append(UsageDailyRollup.tenant_id == tenant_id)
             if event_type:
-                r_filters.append(UsageHourlyRollup.event_type == event_type)
+                r_filters.append(UsageDailyRollup.event_type == event_type)
             total = int(
                 (
                     await session.execute(
                         select(
-                            func.coalesce(func.sum(UsageHourlyRollup.event_count), 0)
+                            func.coalesce(func.sum(UsageDailyRollup.event_count), 0)
                         ).where(*r_filters)
                     )
                 ).scalar_one()
@@ -736,7 +738,7 @@ async def get_system_health(
                       AND relkind IN ('r', 'p')
                       AND relname IN (
                           'tenants', 'users', 'usage_events', 'usage_hourly_rollups',
-                          'ingestion_stage_rollups', 'ingestion_records',
+                          'usage_daily_rollups', 'ingestion_stage_rollups', 'ingestion_records',
                           'dlq_events', 'api_keys', 'admin_audit_logs'
                       )
                     ORDER BY relname
@@ -829,9 +831,12 @@ async def get_kafka_monitoring(
     lag_info = await kafka_service.get_broker_lag_info()
 
     async with open_rls_session(role="platform_admin") as session:
+        hb_cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
         consumers = (
             await session.execute(
-                select(ConsumerHeartbeat).order_by(desc(ConsumerHeartbeat.last_heartbeat_at))
+                select(ConsumerHeartbeat)
+                .where(ConsumerHeartbeat.last_heartbeat_at >= hb_cutoff)
+                .order_by(desc(ConsumerHeartbeat.last_heartbeat_at))
             )
         ).scalars().all()
 
@@ -872,7 +877,10 @@ async def get_kafka_monitoring(
             {
                 "consumer_id": c.consumer_id,
                 "consumer_group": c.consumer_group,
-                "status": c.status,
+                "status": "healthy"
+                if (datetime.now(timezone.utc) - c.last_heartbeat_at).total_seconds() < 30
+                and c.status == "healthy"
+                else "stale",
                 "processed_count": c.processed_count,
                 "failed_count": c.failed_count,
                 "last_lag": c.last_lag,
@@ -1024,16 +1032,10 @@ async def run_performance_simulation(
         chunk = all_messages[start : start + payload.batch_size]
         b_start = time.perf_counter()
         if use_kafka:
-            outcomes = await asyncio.gather(
-                *[
-                    kafka_service.publish_event(
-                        topic=settings.KAFKA_EVENTS_TOPIC,
-                        key=m["tenant_id"],
-                        payload=m,
-                    )
-                    for m in chunk
-                ],
-                return_exceptions=True,
+            outcomes = await kafka_service.publish_batch(
+                topic=settings.KAFKA_EVENTS_TOPIC,
+                key=chunk[0]["tenant_id"],
+                payloads=chunk,
             )
             for m, out in zip(chunk, outcomes):
                 if isinstance(out, Exception) or m.get("_inject_failure"):

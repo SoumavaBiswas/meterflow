@@ -83,7 +83,7 @@ async def run_consumer() -> None:
 
     try:
         while True:
-            batches = await consumer.getmany(timeout_ms=100, max_records=500)
+            batches = await consumer.getmany(timeout_ms=50, max_records=1000)
             payloads = []
             for _tp, msgs in batches.items():
                 for msg in msgs:

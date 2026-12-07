@@ -349,6 +349,7 @@ async def seed_50m(total_events: int, workers: int, chunk_size: int) -> None:
             "ix_usage_events_tenant_type_occurred",
             "ix_usage_events_tenant_uuid",
             "ix_usage_events_persisted_at",
+            "ix_usage_events_occurred_desc",
             "ix_usage_events_occurred_brin",
         ):
             await admin_conn.execute(f"DROP INDEX IF EXISTS {idx_name}")
@@ -397,26 +398,45 @@ async def seed_50m(total_events: int, workers: int, chunk_size: int) -> None:
     try:
         await admin_conn.execute("SET maintenance_work_mem = '512MB'")
         await admin_conn.execute("SET max_parallel_maintenance_workers = 4")
-        await admin_conn.execute("ALTER TABLE usage_events ADD PRIMARY KEY (id, occurred_at)")
+        await admin_conn.execute("SET lock_timeout = '30s'")
         await admin_conn.execute(
-            "ALTER TABLE usage_events ADD CONSTRAINT uq_usage_events_tenant_event_id "
-            "UNIQUE (tenant_id, event_id, occurred_at)"
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'usage_events'::regclass AND conname = 'usage_events_pkey'
+                ) THEN
+                    ALTER TABLE usage_events ADD PRIMARY KEY (id, occurred_at);
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'usage_events'::regclass AND conname = 'uq_usage_events_tenant_event_id'
+                ) THEN
+                    ALTER TABLE usage_events ADD CONSTRAINT uq_usage_events_tenant_event_id
+                        UNIQUE (tenant_id, event_id, occurred_at);
+                END IF;
+            END $$;
+            """
         )
         await admin_conn.execute(
-            "CREATE INDEX ix_usage_events_tenant_occurred ON usage_events (tenant_id, occurred_at)"
+            "CREATE INDEX IF NOT EXISTS ix_usage_events_tenant_occurred ON usage_events (tenant_id, occurred_at)"
         )
         await admin_conn.execute(
-            "CREATE INDEX ix_usage_events_tenant_type_occurred "
+            "CREATE INDEX IF NOT EXISTS ix_usage_events_tenant_type_occurred "
             "ON usage_events (tenant_id, event_type, occurred_at)"
         )
         await admin_conn.execute(
-            "CREATE INDEX ix_usage_events_tenant_uuid ON usage_events (tenant_id, id)"
+            "CREATE INDEX IF NOT EXISTS ix_usage_events_tenant_uuid ON usage_events (tenant_id, id)"
         )
         await admin_conn.execute(
-            "CREATE INDEX ix_usage_events_persisted_at ON usage_events (persisted_at)"
+            "CREATE INDEX IF NOT EXISTS ix_usage_events_persisted_at ON usage_events (persisted_at)"
         )
         await admin_conn.execute(
-            "CREATE INDEX ix_usage_events_occurred_brin ON usage_events USING brin (occurred_at)"
+            "CREATE INDEX IF NOT EXISTS ix_usage_events_occurred_desc ON usage_events (occurred_at DESC)"
+        )
+        await admin_conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_usage_events_occurred_brin ON usage_events USING brin (occurred_at)"
         )
     finally:
         await admin_conn.close()
@@ -449,6 +469,28 @@ async def seed_50m(total_events: int, workers: int, chunk_size: int) -> None:
                 """
             )
 
+        # Populate daily rollups from hourly rollups
+        await rollup_conn.execute(
+            """
+            INSERT INTO usage_daily_rollups (
+                tenant_id, bucket_day, event_type, unit, event_count, total_quantity
+            )
+            SELECT
+                tenant_id,
+                date_trunc('day', bucket_hour) AS bucket_day,
+                event_type,
+                unit,
+                SUM(event_count)::bigint,
+                SUM(total_quantity)::double precision
+            FROM usage_hourly_rollups
+            GROUP BY 1, 2, 3, 4
+            ON CONFLICT (tenant_id, bucket_day, event_type, unit)
+            DO UPDATE SET
+                event_count = EXCLUDED.event_count,
+                total_quantity = EXCLUDED.total_quantity
+            """
+        )
+
         # Populate sharded persisted counters from exact rollup totals
         await rollup_conn.execute(
             """
@@ -470,7 +512,11 @@ async def seed_50m(total_events: int, workers: int, chunk_size: int) -> None:
         print("[6/6] Running ANALYZE and reporting final counts...")
         await rollup_conn.execute("ANALYZE usage_events")
         await rollup_conn.execute("ANALYZE usage_hourly_rollups")
+        await rollup_conn.execute("ANALYZE usage_daily_rollups")
         await rollup_conn.execute("ANALYZE ingestion_stage_rollups")
+        await rollup_conn.execute("ANALYZE ingestion_records")
+        await rollup_conn.execute("ANALYZE tenants")
+        await rollup_conn.execute("ANALYZE api_keys")
 
         exact_count = await rollup_conn.fetchval(
             "SELECT COALESCE(SUM(event_count), 0) FROM usage_hourly_rollups"

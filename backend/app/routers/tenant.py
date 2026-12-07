@@ -11,6 +11,7 @@ from app.models import (
     IngestionRecord,
     IngestionStageRollup,
     Tenant,
+    UsageDailyRollup,
     UsageEvent,
     UsageHourlyRollup,
 )
@@ -81,23 +82,38 @@ async def get_tenant_overview(
     trend_start = now - timedelta(days=14)
 
     async with open_rls_session(role="tenant_user", tenant_id=tenant_id) as session:
-        total_events = int(
-            (
-                await session.execute(
-                    select(
-                        func.coalesce(func.sum(UsageHourlyRollup.event_count), 0)
-                    ).where(UsageHourlyRollup.tenant_id == tenant_id)
+        agg_rows = (
+            await session.execute(
+                select(
+                    UsageDailyRollup.unit,
+                    UsageDailyRollup.event_type,
+                    func.coalesce(func.sum(UsageDailyRollup.event_count), 0).label("event_count"),
+                    func.coalesce(func.sum(UsageDailyRollup.total_quantity), 0).label("total_quantity"),
                 )
-            ).scalar_one()
-        )
+                .where(UsageDailyRollup.tenant_id == tenant_id)
+                .group_by(UsageDailyRollup.unit, UsageDailyRollup.event_type)
+                .order_by(desc("event_count"))
+            )
+        ).all()
+        usage_by_event_type = [
+            UnitAggregation(
+                unit=r[0],
+                event_type=r[1],
+                event_count=int(r[2]),
+                total_quantity=float(r[3]),
+            )
+            for r in agg_rows
+        ]
+        total_events = sum(u.event_count for u in usage_by_event_type)
+
         current_period_events = int(
             (
                 await session.execute(
                     select(
-                        func.coalesce(func.sum(UsageHourlyRollup.event_count), 0)
+                        func.coalesce(func.sum(UsageDailyRollup.event_count), 0)
                     ).where(
-                        UsageHourlyRollup.tenant_id == tenant_id,
-                        UsageHourlyRollup.bucket_hour >= month_start,
+                        UsageDailyRollup.tenant_id == tenant_id,
+                        UsageDailyRollup.bucket_day >= month_start,
                     )
                 )
             ).scalar_one()
@@ -113,43 +129,19 @@ async def get_tenant_overview(
             ).scalar_one()
         )
 
-        agg_rows = (
-            await session.execute(
-                select(
-                    UsageHourlyRollup.unit,
-                    UsageHourlyRollup.event_type,
-                    func.coalesce(func.sum(UsageHourlyRollup.event_count), 0).label("event_count"),
-                    func.coalesce(func.sum(UsageHourlyRollup.total_quantity), 0).label("total_quantity"),
-                )
-                .where(UsageHourlyRollup.tenant_id == tenant_id)
-                .group_by(UsageHourlyRollup.unit, UsageHourlyRollup.event_type)
-                .order_by(desc("event_count"))
-            )
-        ).all()
-        usage_by_event_type = [
-            UnitAggregation(
-                unit=r[0],
-                event_type=r[1],
-                event_count=int(r[2]),
-                total_quantity=float(r[3]),
-            )
-            for r in agg_rows
-        ]
-
-        day_bucket = func.date_trunc("day", UsageHourlyRollup.bucket_hour).label("bucket")
         trend_rows = (
             await session.execute(
                 select(
-                    day_bucket,
-                    func.coalesce(func.sum(UsageHourlyRollup.event_count), 0).label("event_count"),
-                    func.coalesce(func.sum(UsageHourlyRollup.total_quantity), 0).label("total_quantity"),
+                    UsageDailyRollup.bucket_day,
+                    func.coalesce(func.sum(UsageDailyRollup.event_count), 0).label("event_count"),
+                    func.coalesce(func.sum(UsageDailyRollup.total_quantity), 0).label("total_quantity"),
                 )
                 .where(
-                    UsageHourlyRollup.tenant_id == tenant_id,
-                    UsageHourlyRollup.bucket_hour >= trend_start,
+                    UsageDailyRollup.tenant_id == tenant_id,
+                    UsageDailyRollup.bucket_day >= trend_start.replace(hour=0, minute=0, second=0, microsecond=0),
                 )
-                .group_by(day_bucket)
-                .order_by(day_bucket)
+                .group_by(UsageDailyRollup.bucket_day)
+                .order_by(UsageDailyRollup.bucket_day)
             )
         ).all()
         usage_trends = [
@@ -248,36 +240,34 @@ async def get_tenant_analytics(
     user: AuthenticatedUser = Depends(require_tenant_user),
 ) -> TenantAnalyticsResponse:
     tenant_id = user.tenant_id
-    filters = [UsageHourlyRollup.tenant_id == tenant_id]
+    use_daily = granularity == "day" and not (
+        (start_date and start_date.hour != 0) or (end_date and end_date.hour != 0)
+    )
+    RollupModel = UsageDailyRollup if use_daily else UsageHourlyRollup
+    bucket_col = (
+        UsageDailyRollup.bucket_day if use_daily else UsageHourlyRollup.bucket_hour
+    )
+
+    filters = [RollupModel.tenant_id == tenant_id]
     if start_date:
-        filters.append(UsageHourlyRollup.bucket_hour >= start_date.replace(minute=0, second=0, microsecond=0))
+        filters.append(bucket_col >= start_date.replace(minute=0, second=0, microsecond=0))
     if end_date:
-        filters.append(UsageHourlyRollup.bucket_hour <= end_date)
+        filters.append(bucket_col <= end_date)
     if event_type:
-        filters.append(UsageHourlyRollup.event_type == event_type)
+        filters.append(RollupModel.event_type == event_type)
 
     async with open_rls_session(role="tenant_user", tenant_id=tenant_id) as session:
-        total_events = int(
-            (
-                await session.execute(
-                    select(func.coalesce(func.sum(UsageHourlyRollup.event_count), 0)).where(
-                        *filters
-                    )
-                )
-            ).scalar_one()
-        )
-
         agg_rows = (
             await session.execute(
                 select(
-                    UsageHourlyRollup.unit,
-                    UsageHourlyRollup.event_type,
-                    func.coalesce(func.sum(UsageHourlyRollup.event_count), 0).label("event_count"),
-                    func.coalesce(func.sum(UsageHourlyRollup.total_quantity), 0).label("total_quantity"),
+                    RollupModel.unit,
+                    RollupModel.event_type,
+                    func.coalesce(func.sum(RollupModel.event_count), 0).label("event_count"),
+                    func.coalesce(func.sum(RollupModel.total_quantity), 0).label("total_quantity"),
                 )
                 .where(*filters)
-                .group_by(UsageHourlyRollup.unit, UsageHourlyRollup.event_type)
-                .order_by(UsageHourlyRollup.unit, desc("total_quantity"))
+                .group_by(RollupModel.unit, RollupModel.event_type)
+                .order_by(RollupModel.unit, desc("total_quantity"))
             )
         ).all()
         aggregations_by_unit = [
@@ -289,22 +279,21 @@ async def get_tenant_analytics(
             )
             for r in agg_rows
         ]
+        total_events = sum(a.event_count for a in aggregations_by_unit)
 
         bucket_expr = (
-            UsageHourlyRollup.bucket_hour
-            if granularity == "hour"
-            else func.date_trunc("day", UsageHourlyRollup.bucket_hour)
+            bucket_col if (granularity == "hour" or use_daily) else func.date_trunc("day", bucket_col)
         ).label("bucket")
         ts_rows = (
             await session.execute(
                 select(
                     bucket_expr,
-                    UsageHourlyRollup.unit,
-                    func.coalesce(func.sum(UsageHourlyRollup.event_count), 0).label("event_count"),
-                    func.coalesce(func.sum(UsageHourlyRollup.total_quantity), 0).label("total_quantity"),
+                    RollupModel.unit,
+                    func.coalesce(func.sum(RollupModel.event_count), 0).label("event_count"),
+                    func.coalesce(func.sum(RollupModel.total_quantity), 0).label("total_quantity"),
                 )
                 .where(*filters)
-                .group_by(bucket_expr, UsageHourlyRollup.unit)
+                .group_by(bucket_expr, RollupModel.unit)
                 .order_by(bucket_expr)
             )
         ).all()
@@ -322,10 +311,10 @@ async def get_tenant_analytics(
         available_types = list(
             (
                 await session.execute(
-                    select(UsageHourlyRollup.event_type)
-                    .where(UsageHourlyRollup.tenant_id == tenant_id)
+                    select(UsageDailyRollup.event_type)
+                    .where(UsageDailyRollup.tenant_id == tenant_id)
                     .distinct()
-                    .order_by(UsageHourlyRollup.event_type)
+                    .order_by(UsageDailyRollup.event_type)
                 )
             )
             .scalars()
@@ -360,14 +349,14 @@ async def list_tenant_events(
 
     async with open_rls_session(role="tenant_user", tenant_id=tenant_id) as session:
         if not start_date and not end_date:
-            rollup_filters = [UsageHourlyRollup.tenant_id == tenant_id]
+            rollup_filters = [UsageDailyRollup.tenant_id == tenant_id]
             if event_type:
-                rollup_filters.append(UsageHourlyRollup.event_type == event_type)
+                rollup_filters.append(UsageDailyRollup.event_type == event_type)
             total = int(
                 (
                     await session.execute(
                         select(
-                            func.coalesce(func.sum(UsageHourlyRollup.event_count), 0)
+                            func.coalesce(func.sum(UsageDailyRollup.event_count), 0)
                         ).where(*rollup_filters)
                     )
                 ).scalar_one()
@@ -615,10 +604,10 @@ async def get_tenant_account(
             (
                 await session.execute(
                     select(
-                        func.coalesce(func.sum(UsageHourlyRollup.event_count), 0)
+                        func.coalesce(func.sum(UsageDailyRollup.event_count), 0)
                     ).where(
-                        UsageHourlyRollup.tenant_id == user.tenant_id,
-                        UsageHourlyRollup.bucket_hour >= month_start,
+                        UsageDailyRollup.tenant_id == user.tenant_id,
+                        UsageDailyRollup.bucket_day >= month_start,
                     )
                 )
             ).scalar_one()

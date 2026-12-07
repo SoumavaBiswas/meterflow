@@ -16,6 +16,7 @@ from app.models import (
     IngestionRecord,
     IngestionStageRollup,
     Tenant,
+    UsageDailyRollup,
     UsageEvent,
     UsageHourlyRollup,
     User,
@@ -237,11 +238,28 @@ async def seed_database() -> None:
                     )
                 )
 
+                daily_map: dict[tuple[datetime, str, str], tuple[int, float]] = {}
                 for (b_hr, ev_type, unit), (cnt, tot_q) in rollup_map.items():
                     session.add(
                         UsageHourlyRollup(
                             tenant_id=tenant.id,
                             bucket_hour=b_hr,
+                            event_type=ev_type,
+                            unit=unit,
+                            event_count=cnt,
+                            total_quantity=tot_q,
+                        )
+                    )
+                    b_day = b_hr.replace(hour=0, minute=0, second=0, microsecond=0)
+                    dk = (b_day, ev_type, unit)
+                    dc, dq = daily_map.get(dk, (0, 0.0))
+                    daily_map[dk] = (dc + cnt, dq + tot_q)
+
+                for (b_day, ev_type, unit), (cnt, tot_q) in daily_map.items():
+                    session.add(
+                        UsageDailyRollup(
+                            tenant_id=tenant.id,
+                            bucket_day=b_day,
                             event_type=ev_type,
                             unit=unit,
                             event_count=cnt,
