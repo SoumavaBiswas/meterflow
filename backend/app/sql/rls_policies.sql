@@ -93,6 +93,26 @@ CREATE POLICY usage_hourly_rollups_isolation_policy ON usage_hourly_rollups
         )
     );
 
+-- 4b. usage_daily_rollups RLS
+ALTER TABLE usage_daily_rollups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE usage_daily_rollups FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS usage_daily_rollups_isolation_policy ON usage_daily_rollups;
+CREATE POLICY usage_daily_rollups_isolation_policy ON usage_daily_rollups
+    USING (
+        current_setting('app.current_role', true) = 'platform_admin'
+        OR (
+            current_setting('app.current_role', true) IN ('tenant_user', 'ingest_worker')
+            AND tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '')
+        )
+    )
+    WITH CHECK (
+        current_setting('app.current_role', true) = 'platform_admin'
+        OR (
+            current_setting('app.current_role', true) IN ('tenant_user', 'ingest_worker')
+            AND tenant_id::text = NULLIF(current_setting('app.current_tenant_id', true), '')
+        )
+    );
+
 -- 5. ingestion_stage_rollups RLS
 ALTER TABLE ingestion_stage_rollups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE ingestion_stage_rollups FORCE ROW LEVEL SECURITY;

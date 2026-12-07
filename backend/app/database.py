@@ -27,8 +27,8 @@ def _make_engine(url: str) -> AsyncEngine:
     return create_async_engine(
         url,
         echo=False,
-        pool_size=25,
-        max_overflow=50,
+        pool_size=20,
+        max_overflow=25,
         pool_timeout=30,
         pool_pre_ping=True,
     )
@@ -128,7 +128,11 @@ async def ensure_usage_event_partitions(conn) -> None:
 
 
 async def init_schema_and_rls() -> None:
-    """Create tables using the owner/migration engine, ensure partitions, and apply RLS."""
+    """Create tables using the owner/migration engine, ensure partitions, and apply RLS.
+
+    Uses a transaction advisory lock so multi-worker Uvicorn startup never collides
+    with concurrent DROP/CREATE POLICY catalog updates.
+    """
     from app import models  # noqa: F401
 
     sql_dir = Path(__file__).parent / "sql"
@@ -136,6 +140,7 @@ async def init_schema_and_rls() -> None:
     rls_sql = (sql_dir / "rls_policies.sql").read_text(encoding="utf-8")
 
     async with admin_migration_engine.begin() as conn:
+        await conn.execute(text("SELECT pg_advisory_xact_lock(987654321)"))
         await conn.execute(text(init_roles_sql))
 
         # Upgrade unpartitioned legacy usage_events table if present
@@ -153,9 +158,29 @@ async def init_schema_and_rls() -> None:
         await conn.run_sync(Base.metadata.create_all)
         await ensure_usage_event_partitions(conn)
 
-        for statement in _split_sql_statements(rls_sql):
-            if statement:
-                await conn.execute(text(statement))
+        # Ensure critical descending index exists even on upgraded DBs
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_usage_events_occurred_desc "
+                "ON usage_events (occurred_at DESC)"
+            )
+        )
+
+        # Apply RLS policies only if not already enforced on all core tables
+        enforced_count = (
+            await conn.execute(
+                text(
+                    "SELECT count(*) FROM pg_class "
+                    "WHERE relnamespace = 'public'::regnamespace "
+                    "AND relname IN ('usage_events', 'usage_hourly_rollups', 'usage_daily_rollups', 'ingestion_stage_rollups') "
+                    "AND relrowsecurity = true AND relforcerowsecurity = true"
+                )
+            )
+        ).scalar_one()
+        if int(enforced_count) < 4:
+            for statement in _split_sql_statements(rls_sql):
+                if statement:
+                    await conn.execute(text(statement))
 
 
 def _split_sql_statements(sql_text: str) -> list[str]:
