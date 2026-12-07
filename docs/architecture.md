@@ -1,6 +1,17 @@
 # MeterFlow System Architecture
 
-This document illustrates the runtime architecture, security boundaries, data flows, and operational pipelines of MeterFlow.
+This document illustrates the runtime architecture, security boundaries, data flows, repository layout, and requirement mapping of MeterFlow.
+
+## 0. Repository Structure & Requirement Mapping
+
+| Area | Implementation Location |
+| --- | --- |
+| **A. Auth & RBAC (`platform_admin`, `tenant_user`, `X-API-Key`)** | `backend/app/security.py`, `backend/app/routers/auth.py`, `backend/app/models.py`, `backend/app/routers/ingest.py` |
+| **B. Admin Dashboard (8 Pages + Safeguards + Audit)** | `backend/app/routers/admin.py`, `backend/app/audit.py`, `frontend/src/components/AdminLayout.tsx`, `frontend/src/pages/admin/` |
+| **C. Tenant Dashboard (6 Pages + Unit Analytics + Keys)** | `backend/app/routers/tenant.py`, `frontend/src/components/TenantLayout.tsx`, `frontend/src/pages/tenant/` |
+| **D. Tenant Isolation & PostgreSQL RLS** | `backend/app/sql/init_roles.sql`, `backend/app/sql/rls_policies.sql`, `backend/app/database.py`, `backend/tests/` |
+| **E. Frontend Role Routing & Seeds** | `frontend/src/App.tsx`, `frontend/src/context/AuthContext.tsx`, `backend/app/seed.py`, `backend/app/seed_50m.py` |
+| **50M+ Scale, Kafka & Concurrency** | `backend/app/kafka_service.py`, `backend/app/consumer_worker.py`, `backend/app/benchmark_concurrency.py`, `docker-compose.yml` |
 
 ---
 
