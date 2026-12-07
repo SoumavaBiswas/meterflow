@@ -18,14 +18,14 @@ async def test_rls_enabled_and_forced_on_all_tenant_tables(seeded_fixtures):
                       AND relkind IN ('r', 'p')
                       AND relname IN (
                           'tenants', 'users', 'usage_events', 'usage_hourly_rollups',
-                          'ingestion_stage_rollups', 'ingestion_records',
+                          'usage_daily_rollups', 'ingestion_stage_rollups', 'ingestion_records',
                           'dlq_events', 'api_keys', 'admin_audit_logs'
                       )
                     """
                 )
             )
         ).all()
-        assert len(rows) == 9
+        assert len(rows) == 10
         for table_name, enabled, forced in rows:
             assert enabled is True, f"RLS not enabled on {table_name}"
             assert forced is True, f"RLS not forced on {table_name}"

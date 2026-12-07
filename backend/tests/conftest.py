@@ -30,6 +30,7 @@ from app.models import (
     IngestionRecord,
     IngestionStageRollup,
     Tenant,
+    UsageDailyRollup,
     UsageEvent,
     UsageHourlyRollup,
     User,
@@ -51,7 +52,7 @@ async def seeded_fixtures():
             await session.execute(
                 text(
                     "TRUNCATE TABLE admin_audit_logs, dlq_events, ingestion_records, "
-                    "ingestion_stage_rollups, usage_hourly_rollups, "
+                    "ingestion_stage_rollups, usage_hourly_rollups, usage_daily_rollups, "
                     "usage_events, api_keys, users, tenants, consumer_heartbeats CASCADE"
                 )
             )
@@ -195,6 +196,7 @@ async def seeded_fixtures():
             )
             session.add_all([rec_a, rec_b])
             bucket_hr = (now - timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+            bucket_day = bucket_hr.replace(hour=0, minute=0, second=0, microsecond=0)
             session.add_all(
                 [
                     UsageHourlyRollup(
@@ -208,6 +210,22 @@ async def seeded_fixtures():
                     UsageHourlyRollup(
                         tenant_id=tenant_b.id,
                         bucket_hour=bucket_hr,
+                        event_type="llm.tokens",
+                        unit="tokens",
+                        event_count=1,
+                        total_quantity=9999.0,
+                    ),
+                    UsageDailyRollup(
+                        tenant_id=tenant_a.id,
+                        bucket_day=bucket_day,
+                        event_type="api.request",
+                        unit="requests",
+                        event_count=1,
+                        total_quantity=42.0,
+                    ),
+                    UsageDailyRollup(
+                        tenant_id=tenant_b.id,
+                        bucket_day=bucket_day,
                         event_type="llm.tokens",
                         unit="tokens",
                         event_count=1,
