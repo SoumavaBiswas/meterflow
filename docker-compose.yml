@@ -1,0 +1,136 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: meterflow-postgres
+    shm_size: 2gb
+    environment:
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-meterflow_owner}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:-dev_owner_password_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-meterflow}
+    command:
+      - postgres
+      - -c
+      - max_connections=250
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=8GB
+      - -c
+      - work_mem=32MB
+      - -c
+      - maintenance_work_mem=512MB
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - min_wal_size=512MB
+      - -c
+      - wal_buffers=64MB
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - max_worker_processes=12
+      - -c
+      - max_parallel_workers=8
+      - -c
+      - max_parallel_workers_per_gather=4
+      - -c
+      - max_parallel_maintenance_workers=4
+    ports:
+      - "${POSTGRES_PORT:-5435}:5432"
+    volumes:
+      - meterflow_pg_data:/var/lib/postgresql/data
+      - ./backend/app/sql/init_roles.sql:/docker-entrypoint-initdb.d/01_init_roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_SUPERUSER:-meterflow_owner} -d ${POSTGRES_DB:-meterflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  kafka:
+    image: apache/kafka:3.8.1
+    container_name: meterflow-kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9094,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    ports:
+      - "9094:9094"
+    volumes:
+      - meterflow_kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: meterflow-backend
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_APP_USER:-meterflow_app}:${POSTGRES_APP_PASSWORD:-dev_app_password_change_me}@postgres:5432/${POSTGRES_DB:-meterflow}
+      ADMIN_MIGRATION_DATABASE_URL: postgresql+asyncpg://${POSTGRES_SUPERUSER:-meterflow_owner}:${POSTGRES_SUPERUSER_PASSWORD:-dev_owner_password_change_me}@postgres:5432/${POSTGRES_DB:-meterflow}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-only-jwt-secret-key-replace-in-production-32chars}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_ENABLED: ${KAFKA_ENABLED:-true}
+      CORS_ORIGINS: http://localhost:5173,http://localhost:3100
+    ports:
+      - "8100:8100"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8100 --workers 4
+
+  consumer:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: meterflow-consumer
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_APP_USER:-meterflow_app}:${POSTGRES_APP_PASSWORD:-dev_app_password_change_me}@postgres:5432/${POSTGRES_DB:-meterflow}
+      ADMIN_MIGRATION_DATABASE_URL: postgresql+asyncpg://${POSTGRES_SUPERUSER:-meterflow_owner}:${POSTGRES_SUPERUSER_PASSWORD:-dev_owner_password_change_me}@postgres:5432/${POSTGRES_DB:-meterflow}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_ENABLED: ${KAFKA_ENABLED:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    command: python -m app.consumer_worker
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: http://localhost:8100
+    container_name: meterflow-frontend
+    ports:
+      - "3100:80"
+    depends_on:
+      - backend
+
+volumes:
+  meterflow_pg_data:
+  meterflow_kafka_data:
