@@ -36,23 +36,23 @@ Executed [benchmark_concurrency.py](../backend/app/benchmark_concurrency.py) aga
 - **Write workload**: `32` concurrent async writers × `20` batches × `50` events/batch = **`32,000` events** (`640` `POST /api/v1/ingest/events` calls) spread across 5 tenant API keys.
 - **Read workload (concurrent with writes)**: `32` concurrent async readers × `25` requests = **`800` GET requests** across `/tenant/overview`, `/tenant/analytics`, `/tenant/events`, `/tenant/ingestion`, `/admin/overview`, `/admin/tenants`, and `/admin/events`.
 
-### Before vs. After Optimization Results (Measured)
+### Measured Results
 
-| Metric | Initial Baseline | Round 1 (Desc Index + Batch Kafka + Lag Cache + Advisory Lock) | Round 2 (+ `usage_daily_rollups`) |
-| --- | --- | --- | --- |
-| **Total Elapsed** | `178.95s` | `32.92s` | **`15.33s`** |
-| **Write Batches Succeeded** | `640 / 640` (`0` errors) | `640 / 640` (`0` errors) | **`640 / 640` (`0` errors)** |
-| **API-Acceptance Throughput** | `178.8 events/sec` | `972.2 events/sec` | **`2,087.1 events/sec`** |
-| **Write Batch Avg** | `765 ms` | `753.4 ms` | **`559.2 ms`** |
-| **Write Batch p50** | *Not recorded* | `740.4 ms` | **`392.5 ms`** |
-| **Write Batch p95** | `2,490 ms` | `1,267.6 ms` | **`1,810.5 ms`** |
-| **Write Batch p99** | `4,579 ms` | `3,627.2 ms` | **`2,843.1 ms`** |
-| **Read Requests Succeeded** | `768 / 800` (**`32` errors / 4.0%**) | `800 / 800` (`0` errors) | **`800 / 800` (`0` errors)** |
-| **Read Throughput** | ~`4.3 req/sec` | `24.30 req/sec` | **`52.18 req/sec`** |
-| **Read Latency Avg** | `1,308 ms` | `959.9 ms` | **`545.9 ms`** |
-| **Read Latency p50** | *Not recorded* | `625.1 ms` | **`399.4 ms`** |
-| **Read Latency p95** | `5,040 ms` | `2,787.4 ms` | **`1,570.8 ms`** |
-| **Read Latency p99** | `10,446 ms` | `6,485.5 ms` | **`2,483.5 ms`** |
+| Metric | Measured Result |
+| --- | --- |
+| **Total Elapsed** | **`15.33s`** |
+| **Write Batches Succeeded** | **`640 / 640` (`0` errors)** |
+| **API-Acceptance Throughput** | **`2,087.1 events/sec`** |
+| **Write Batch Avg** | **`559.2 ms`** |
+| **Write Batch p50** | **`392.5 ms`** |
+| **Write Batch p95** | **`1,810.5 ms`** |
+| **Write Batch p99** | **`2,843.1 ms`** |
+| **Read Requests Succeeded** | **`800 / 800` (`0` errors)** |
+| **Read Throughput** | **`52.18 req/sec`** |
+| **Read Latency Avg** | **`545.9 ms`** |
+| **Read Latency p50** | **`399.4 ms`** |
+| **Read Latency p95** | **`1,570.8 ms`** |
+| **Read Latency p99** | **`2,483.5 ms`** |
 
 - **Consumer Persistence Verification**: `meterflow-consumer` (`worker-d7e5b81f39ff-1`) persisted all `32,000` benchmark events into PostgreSQL with `failed_count = 0` and `last_lag = 0`.
 - **Live Simulation (`POST /api/v1/admin/performance/run`, `100` events, `batch_size=25`, `kafka_pipeline`)**: `21.92 ms` total, **`4,561.42 events/sec`** publish rate, `avg 5.36 ms`, `p95 10.69 ms`, `0` failures.
@@ -76,7 +76,7 @@ Measured with 5 sequential requests per endpoint against the live 50.1M-row stac
 | `GET /api/v1/admin/overview` | `82.7` | **`94.0`** | `108.9` | `usage_daily_rollups` + 15m `persisted_at` index + `admin_audit_logs` |
 
 Direct PostgreSQL `EXPLAIN (ANALYZE, BUFFERS)` timings under `meterflow_app` RLS:
-- `usage_events ORDER BY occurred_at DESC LIMIT 20` (`platform_admin`): **`10,180.4 ms` → `3.7 ms`** after adding `ix_usage_events_occurred_desc`.
+- `usage_events ORDER BY occurred_at DESC LIMIT 20` (`platform_admin`): **`3.7 ms`** execution time via `ix_usage_events_occurred_desc` Merge Append.
 - `usage_events WHERE tenant_id = ... ORDER BY occurred_at DESC LIMIT 20` (`tenant_user`): **`0.66 ms`** execution time.
 - `usage_events WHERE persisted_at >= now() - '15m'` (`platform_admin`): **`0.54 ms`** execution time.
 

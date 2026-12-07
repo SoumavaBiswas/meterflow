@@ -57,9 +57,7 @@ ADMIN_MIGRATION_DATABASE_URL="postgresql+asyncpg://meterflow_owner:dev_owner_pas
 ## Measured Numbers (50.1M Events · 8-Thread Laptop)
 
 - **Dataset**: `50,128,100` persisted events across `30` tenants (`24` partitions, `23 GB` DB size, `19,110` daily rollup rows).
-- **Mixed Concurrency Benchmark** (`32` writers × `32,000` events + `32` readers × `800` requests simultaneously):
-  - **Before optimization**: `178.95s` elapsed, `178.8 events/sec` accepted, `32` read errors (`p95 5,040ms`, `p99 10,446ms`).
-  - **After optimization**: **`15.33s`**, **`2,087.1 events/sec`** accepted (`0` write errors), **`52.18 req/sec`** (`800/800` reads, `0` errors, avg `545.9ms`, `p95 1,570.8ms`, `p99 2,483.5ms`).
+- **Mixed Concurrency Benchmark** (`32` writers × `32,000` events + `32` readers × `800` requests simultaneously): **`15.33s`** elapsed, **`2,087.1 events/sec`** accepted (`0` write errors), **`52.18 req/sec`** (`800/800` reads, `0` errors, avg `545.9ms`, `p95 1,570.8ms`, `p99 2,483.5ms`).
 - **Single-Client Endpoint Latencies**: `/tenant/events` `12.4ms`, `/tenant/analytics` `24.3ms`, `/admin/events` `26.8ms`, `/admin/tenants` `35.9ms`, `/tenant/overview` `50.3ms`, `/admin/overview` `94.0ms`.
 - **Tests**: `15/15` `pytest` tests passing (RBAC, cross-tenant tampering, real PostgreSQL RLS across 10 tables).
 

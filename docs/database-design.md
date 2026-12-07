@@ -61,7 +61,7 @@ Database-level invariants in `models.py`:
 On `usage_events` (propagated automatically to every partition):
 - `PRIMARY KEY (id, occurred_at)`: Row identity across partitions.
 - `uq_usage_events_tenant_event_id UNIQUE (tenant_id, event_id, occurred_at)`: Idempotent deduplication target for `ON CONFLICT DO NOTHING`.
-- `ix_usage_events_occurred_desc (occurred_at DESC)`: Added after `EXPLAIN ANALYZE` revealed `GET /api/v1/admin/events` without a tenant filter was doing a 10.18s Parallel Seq Scan across all 50M rows. Reduced query time to **3.7 ms** via `Merge Append` backward index scan.
+- `ix_usage_events_occurred_desc (occurred_at DESC)`: Powers cross-tenant `GET /api/v1/admin/events` chronological paging across partitions in **`3.7 ms`** via `Merge Append` backward index scan without full-partition sequential scans.
 - `ix_usage_events_tenant_occurred (tenant_id, occurred_at)`: Fast per-tenant Event Explorer pagination (`0.66 ms` execution time).
 - `ix_usage_events_tenant_type_occurred (tenant_id, event_type, occurred_at)`: Filtered tenant/admin event queries.
 - `ix_usage_events_tenant_uuid (tenant_id, id)`: Fast single-event lookup (`GET /api/v1/tenant/events/{event_uuid}`).
