@@ -1,8 +1,8 @@
 # Scalability Analysis (10× Traffic, 500M Events, 10,000 Tenants)
 
-This document analyzes what breaks first in MeterFlow when scaling **10×** from the measured baseline (`2,087 events/sec` API acceptance, `50.1M` events, `30` tenants, `1` Kafka partition, `1` PostgreSQL primary) to **`~20,000+ events/sec`**, **`500M` events**, and **`1,000–10,000` tenants**.
+This document analyzes what breaks first in MeterFlow when scaling **10×** from the current baseline (`2,087 events/sec` API acceptance, `50.1M` events, `30` tenants, `6` Kafka partitions on a single KRaft broker with `1` consumer replica, `1` PostgreSQL primary) to **`~20,000+ events/sec`**, **`500M` events**, and **`1,000–10,000` tenants**.
 
-> **Measured vs. Projected**: Baseline figures (`2,087.1 events/sec`, `23 GB` DB size, `1` Kafka partition, `52.18 req/sec` mixed reads) are **directly measured**. Failure modes and scaling targets at 10× / 500M / 10k tenants are **architectural projections** grounded in the measured system behavior.
+> **Measured vs. Projected**: Baseline figures (`2,087.1 events/sec`, `23 GB` DB size, `52.18 req/sec` mixed reads) are **directly measured**. Failure modes and scaling targets at 10× / 500M / 10k tenants are **architectural projections** grounded in the measured system behavior.
 
 ---
 
@@ -17,10 +17,10 @@ This document analyzes what breaks first in MeterFlow when scaling **10×** from
 - **Trade-offs**: Separate deployments and cache invalidation add operational moving parts; stateless API scaling alone **does not** relieve downstream Kafka or PostgreSQL write limits.
 
 ### 1.2 Kafka Partitions and Broker Throughput
-- **Why it becomes a bottleneck**: Today `meterflow.usage.events` has **1 partition** and **ReplicationFactor 1** on a single KRaft broker. A single partition caps `meterflow-persister-group` to **1 active consumer**, and a single broker risks data loss on disk failure.
+- **Why it becomes a bottleneck**: Today `meterflow.usage.events` has **6 partitions** (`KAFKA_NUM_PARTITIONS=6`, `ReplicationFactor=1`) on a single KRaft broker with **1 consumer replica**. At 10× traffic, 6 partitions cap maximum consumer parallelism at 6 workers, a single broker limits disk/network I/O, and replication factor 1 risks data loss on disk failure.
 - **How to detect / Metrics**: Increasing consumer group lag (`total_lag` on `/admin/kafka`), broker network/disk I/O saturation, `Produce` request latency spikes.
 - **User experience**: `Ingestion Activity` shows events stuck in `acked_by_kafka` for minutes before appearing in `Event Explorer`.
-- **Immediate mitigation**: Alter `meterflow.usage.events` to `12–32` partitions and deploy `3–4` `meterflow-consumer` replicas.
+- **Immediate mitigation**: Scale `meterflow-consumer` replicas up to `6` (`docker compose up -d --scale consumer=6`) and alter `meterflow.usage.events` to `12–32` partitions if needed.
 - **Long-term solution**: Multi-broker Kafka cluster (3+ brokers, `replication.factor=3`, `min.insync.replicas=2`, `acks=all`) with pre-provisioned partition counts (e.g., 64 partitions).
 - **Trade-offs**: Higher replication increases producer latency (`acks=all` across AZs) and broker storage cost (3×).
 
@@ -105,4 +105,4 @@ This document analyzes what breaks first in MeterFlow when scaling **10×** from
 | --- | --- | --- |
 | **50M → 500M events** | Index RAM fit, `Planning Time` across partitions, `COUNT(*)` on date filters, `usage_hourly_rollups` size | Daily partitions + `pg_partman`, `usage_monthly_rollups` + `platform_daily_rollups`, cursor pagination + bounded counts, cold archival to Parquet/ClickHouse |
 | **30 → 1,000–10,000 tenants** | `admin/overview` & `admin/tenants` rollup scans, `api_keys` / `users` lookups, hot-row locks on `ingestion_stage_rollups` for top tenants | `platform_daily_rollups` table (O(days) independent of tenant count!), PgBouncer transaction pooling, read replicas for dashboard reads |
-| **2k → 20k+ events/sec (10× traffic)** | 1 Kafka partition, single consumer, double `ingestion_records` writes on PG primary, API worker CPU | 32–64 Kafka partitions + multi-broker KRaft, horizontal consumer pool + virtual tenant sharding, remove per-event `ingestion_records` `UPDATE` churn, separate `ingest` vs. `dashboard` API pods |
+| **2k → 20k+ events/sec (10× traffic)** | Single consumer replica, single-broker Kafka (`RF=1`), PostgreSQL primary `ingestion_records` + index write saturation, API worker CPU | 32–64 Kafka partitions + multi-broker KRaft, horizontal consumer pool + virtual tenant sharding, trim per-event `ingestion_records` churn, separate `ingest` vs. `dashboard` API pods |

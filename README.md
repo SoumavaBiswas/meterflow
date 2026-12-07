@@ -60,6 +60,7 @@ ADMIN_MIGRATION_DATABASE_URL="postgresql+asyncpg://meterflow_owner:dev_owner_pas
 - **Mixed Concurrency Benchmark** (`32` writers × `32,000` events + `32` readers × `800` requests simultaneously): **`15.33s`** elapsed, **`2,087.1 events/sec`** accepted (`0` write errors), **`52.18 req/sec`** (`800/800` reads, `0` errors, avg `545.9ms`, `p95 1,570.8ms`, `p99 2,483.5ms`).
 - **Single-Client Endpoint Latencies**: `/tenant/events` `12.4ms`, `/tenant/analytics` `24.3ms`, `/admin/events` `26.8ms`, `/admin/tenants` `35.9ms`, `/tenant/overview` `50.3ms`, `/admin/overview` `94.0ms`.
 - **Tests**: `15/15` `pytest` tests passing (RBAC, cross-tenant tampering, real PostgreSQL RLS across 10 tables).
+- **What Breaks First at 10×**: Single PostgreSQL primary write IOPS (`ingestion_records` + 7 indexes + rollups), single `meterflow-consumer` replica & hot-tenant Kafka partition skew, and 500M-row index/analytics scans—solved via PgBouncer, read replicas, multi-broker Kafka + consumer scaling, and streaming high-cardinality analytics to ClickHouse ([details](docs/scalability-analysis.md)).
 
 ---
 
